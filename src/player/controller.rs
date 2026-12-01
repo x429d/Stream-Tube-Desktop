@@ -335,7 +335,7 @@ impl Player {
 
     fn sync_idle(&self, cx: &mut App) {
         if self.in_pip || self.foreground && crate::ui::pip::handle(cx).is_none() {
-            crate::idle_inhibit::set_playing(cx, self.should_inhibit_idle());
+            crate::idle_inhibit::set_playing(cx, self.should_inhibit_idle(), !self.audio_only);
         }
     }
 

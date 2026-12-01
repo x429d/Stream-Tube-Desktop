@@ -18,12 +18,15 @@ struct IdleState {
     main: Option<RawSurface>,
     pip: Option<RawSurface>,
     playing: bool,
+    keep_display: bool,
     #[cfg(target_os = "linux")]
     wayland: Option<Wayland>,
     #[cfg(target_os = "linux")]
     guard: Option<InhibitorGuard>,
     #[cfg(target_os = "linux")]
     failed: bool,
+    #[cfg(target_os = "macos")]
+    mac_guard: Option<macos::AssertionGuard>,
 }
 
 /// App-global playback inhibition state.
@@ -60,12 +63,13 @@ pub fn set_pip_window(cx: &mut App, window: Option<&Window>) {
 }
 
 /// Called by the player whenever its "should stay awake" state changes.
-pub fn set_playing(cx: &mut App, playing: bool) {
+pub fn set_playing(cx: &mut App, playing: bool, keep_display: bool) {
     let s = state(cx);
-    if s.playing == playing {
+    if s.playing == playing && s.keep_display == keep_display {
         return;
     }
     s.playing = playing;
+    s.keep_display = keep_display;
     apply(s);
 }
 
@@ -80,6 +84,10 @@ pub fn release(cx: &mut App) {
     {
         s.guard = None;
         s.wayland = None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        s.mac_guard = None;
     }
     apply(s);
 }
@@ -109,8 +117,152 @@ fn raw_surface(window: &Window) -> Option<RawSurface> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn apply(_: &mut IdleState) {}
+
+#[cfg(target_os = "macos")]
+fn apply(s: &mut IdleState) {
+    if !s.playing {
+        s.mac_guard = None;
+        return;
+    }
+    let kind = if s.keep_display {
+        macos::AssertionKind::Display
+    } else {
+        macos::AssertionKind::System
+    };
+    if s.mac_guard.as_ref().is_some_and(|g| g.kind() == kind) {
+        return;
+    }
+    s.mac_guard = None;
+    match macos::AssertionGuard::acquire(kind) {
+        Ok(guard) => s.mac_guard = Some(guard),
+        Err(e) => eprintln!("streamtube: macOS sleep assertion unavailable: {e}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{Result, bail};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_IO_RETURN_SUCCESS: i32 = 0;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMAssertionCreateWithName(
+            assertion_type: *const c_void,
+            assertion_level: u32,
+            assertion_name: *const c_void,
+            assertion_id: *mut u32,
+        ) -> i32;
+        fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum AssertionKind {
+        Display,
+        System,
+    }
+
+    impl AssertionKind {
+        fn assertion_type(self) -> &'static str {
+            match self {
+                Self::Display => "PreventUserIdleDisplaySleep",
+                Self::System => "PreventUserIdleSystemSleep",
+            }
+        }
+    }
+
+    struct CfString(*const c_void);
+
+    impl CfString {
+        fn new(s: &str) -> Result<Self> {
+            let ptr = unsafe {
+                CFStringCreateWithBytes(
+                    ptr::null(),
+                    s.as_ptr(),
+                    s.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                )
+            };
+            if ptr.is_null() {
+                bail!("CFStringCreateWithBytes returned null");
+            }
+            Ok(Self(ptr))
+        }
+    }
+
+    impl Drop for CfString {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    pub(super) struct AssertionGuard {
+        id: u32,
+        kind: AssertionKind,
+    }
+
+    impl AssertionGuard {
+        pub(super) fn kind(&self) -> AssertionKind {
+            self.kind
+        }
+
+        pub(super) fn acquire(kind: AssertionKind) -> Result<Self> {
+            let ty = CfString::new(kind.assertion_type())?;
+            let name = CfString::new("Stream Tube playback")?;
+            let mut id = 0u32;
+            let status = unsafe {
+                IOPMAssertionCreateWithName(ty.0, K_IOPM_ASSERTION_LEVEL_ON, name.0, &mut id)
+            };
+            if status != K_IO_RETURN_SUCCESS {
+                bail!("IOPMAssertionCreateWithName failed with IOReturn {status:#x}");
+            }
+            Ok(Self { id, kind })
+        }
+    }
+
+    impl Drop for AssertionGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = IOPMAssertionRelease(self.id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn acquires_and_releases_display_and_system_assertions() {
+            let display = AssertionGuard::acquire(AssertionKind::Display).unwrap();
+            assert_eq!(display.kind(), AssertionKind::Display);
+            drop(display);
+
+            let system = AssertionGuard::acquire(AssertionKind::System).unwrap();
+            assert_eq!(system.kind(), AssertionKind::System);
+            drop(system);
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn apply(s: &mut IdleState) {
