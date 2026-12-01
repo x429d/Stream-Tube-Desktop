@@ -3,6 +3,7 @@
 use crate::player::controller::{KeyboardFeedback, Player, player};
 use crate::player::view::PlayerView;
 use crate::ui::*;
+use gpui_kit::component::button::Button;
 
 #[derive(Default)]
 pub struct PipWindow(Option<(AnyWindowHandle, Entity<Player>)>);
@@ -46,6 +47,8 @@ pub fn open(cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size))),
         titlebar: None,
         kind: WindowKind::PopUp,
+        // Keep the main window active when ordering the Mac panel onscreen.
+        focus: !cfg!(target_os = "macos"),
         is_resizable: true,
         is_minimizable: false,
         window_min_size: Some(gpui_kit::size(px(256.), px(144.))),
@@ -54,6 +57,11 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     let res = gpui_kit::open_window(opts, cx, |window, cx| {
+        #[cfg(target_os = "macos")]
+        {
+            window.set_window_title("Picture in Picture");
+            crate::macos::configure_pip_window(window);
+        }
         let pl = active.clone();
         let view = cx.new(|cx| {
             let mut v = PlayerView::new(pl.clone(), false, cx);
@@ -132,8 +140,6 @@ pub(crate) fn begin_window_move(window: &Window) {
     window.start_window_move();
 }
 
-/// The PiP window was closed some other way (e.g. Alt+F4): forget it so the
-/// main window shows the video again.
 pub fn window_closed(id: WindowId, cx: &mut App) {
     if handle(cx).is_some_and(|h| h.window_id() == id) {
         clear(cx);
@@ -165,23 +171,11 @@ fn placeholder() -> impl IntoElement {
         .gap_3()
         .child(icon("picture-in-picture").size_8())
         .child(crate::i18n::t("Playing in picture-in-picture").to_string())
-        .child(
-            div()
-                .id("return-from-pip")
-                .px_4()
-                .py_2()
-                .rounded_full()
-                .bg(hsla(0., 0., 1., 0.15))
-                .hover(|s| s.bg(hsla(0., 0., 1., 0.25)))
-                .cursor_pointer()
-                .text_sm()
-                .child(crate::i18n::t("Return to player").to_string())
-                .on_click(|_, _, cx| {
-                    if let Some(h) = handle(cx) {
-                        let _ = h.update(cx, |_, window, cx| close(window, cx));
-                    }
-                }),
-        )
+        .child(Button::new("return-from-pip").label(crate::i18n::t("Return to player").to_string()).on_click(|_, _, cx| {
+            if let Some(panel) = handle(cx) {
+                let _ = panel.update(cx, |_, window, _| window.remove_window());
+            }
+        }))
 }
 
 impl PipView {
@@ -263,18 +257,18 @@ impl Render for PipView {
                     .justify_end()
                     .invisible()
                     .group_hover("pip", |s| s.visible())
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(hsla(0., 0., 0., 0.6), 0.),
-                        linear_color_stop(hsla(0., 0., 0., 0.), 1.),
-                    ))
-                    .child(
-                        div()
-                            .id("pip-drag")
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                    .bg(linear_gradient(180., linear_color_stop(hsla(0., 0., 0., 0.6), 0.), linear_color_stop(hsla(0., 0., 0., 0.), 1.)))
+                    .child({
+                        let drag = div().id("pip-drag").flex_1().h_full();
+                        #[cfg(target_os = "macos")]
+                        let drag = drag.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.start_window_move();
+                        });
+                        #[cfg(not(target_os = "macos"))]
+                        let drag = drag.window_control_area(WindowControlArea::Drag);
+                        drag
+                    })
                     .child(
                         div()
                             .id("pip-close")
@@ -287,9 +281,12 @@ impl Render for PipView {
                             .child(icon("x").size_4().text_color(white()))
                             .on_click(|_, window, cx| {
                                 cx.stop_propagation();
-                                close(window, cx);
+                                window.remove_window();
                             }),
                     ),
             )
     }
 }
+
+#[cfg(test)]
+mod tests;

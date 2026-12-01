@@ -1,6 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
-use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN};
+use super::controller::{KeyboardFeedback, Player, VideoImage, CAPTION_MARGIN};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
 use crate::api::services;
@@ -62,6 +62,9 @@ mod playback_error_tests {
         assert_eq!(playback_error_message(error), error);
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
@@ -254,6 +257,7 @@ impl Render for PlayerView {
         let p = pal(cx);
         let pl = self.player.read(cx);
         let mini = self.mini;
+        let ui = *cx.global::<UiState>();
         let paused = pl.paused;
         let time = self.drag_seek.map(|f| f as f64 * pl.duration).unwrap_or(pl.time);
         let duration = pl.duration;
@@ -278,14 +282,15 @@ impl Render for PlayerView {
             }
         };
         pl.set_caption_margin(caption_margin);
-        let ui = *cx.global::<UiState>();
         let scale = window.scale_factor();
         let view = cx.entity().downgrade();
         let settings = store::settings_snapshot();
         let aspect = aspect::Mode::parse(&settings.aspect_mode);
+        // on macOS also the green traffic light's fullscreen
+        let fullscreen = crate::ui::app::is_fullscreen(window, cx);
         let full_height = settings.theater_mode
             && settings.theater_full_height
-            && !ui.fullscreen
+            && !fullscreen
             && !ui.shorts
             && !mini
             && !self.pip;
@@ -298,7 +303,7 @@ impl Render for PlayerView {
         // A card's overflow_hidden clips to a rectangle in GPUI, so the player rounds its
         // own corners: all four on the watch page, the top two in the mini player (its
         // title sits below), none when it fills the window.
-        let round_all = !mini && !self.pip && !ui.fullscreen && !ui.windowed && !settings.theater_mode;
+        let round_all = !mini && !self.pip && !fullscreen && !ui.windowed && !settings.theater_mode;
         // The mini player's video sits inside the card's one-pixel border.
         let radius = if mini { (mini_player_radius().to_pixels(window.rem_size()) - px(1.)).max(px(0.)) } else { px(12.) };
         let corners = if round_all {
@@ -342,10 +347,9 @@ impl Render for PlayerView {
                     },
                     move |bounds, _, window, _| {
                         // the frame, cropped / zoomed for the aspect mode; what falls
-                        // outside the player is clipped by paint_image
+                        // outside the player is clipped away
                         if let Some(f) = picture {
-                            let dims = f.size(0);
-                            let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
+                            let fsize = f.size();
                             let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
                             let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
                             let (x, y, w, h) = layout;
@@ -357,7 +361,17 @@ impl Render for PlayerView {
                             } else {
                                 bounds
                             };
-                            let _ = window.paint_image(clip, image, corners, f, 0, false);
+                            match f {
+                                VideoImage::Image(f) => {
+                                    let _ = window.paint_image(clip, image, corners, f, 0, false);
+                                }
+                                // GL path: the IOSurface goes straight to GPUI's Metal renderer,
+                                // clipped to the player like paint_image does (without rounded corners)
+                                #[cfg(target_os = "macos")]
+                                VideoImage::Surface(s) => {
+                                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| window.paint_surface(image, s.0));
+                                }
+                            }
                         }
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
@@ -556,7 +570,7 @@ impl Render for PlayerView {
                     let now = Instant::now();
                     let dbl = this.last_click.map(|t| now.duration_since(t) < Duration::from_millis(300)).unwrap_or(false);
                     this.last_click = Some(now);
-                    if dbl && store::settings_snapshot().double_click_fullscreen {
+                    if dbl && !this.pip && store::settings_snapshot().double_click_fullscreen {
                         crate::ui::app::toggle_fullscreen(window, cx);
                         // undo the pause toggle from the first click
                         this.player.update(cx, |p, cx| p.toggle_pause(cx));
@@ -789,7 +803,7 @@ impl Render for PlayerView {
                     );
                 }
             }
-            root = root.child(self.render_controls(time, duration, ui, window, cx));
+            root = root.child(self.render_controls(time, duration, window, cx));
         }
         if let Some(m) = self.menu {
             root = root.child(self.render_menu(m, cx));
@@ -824,8 +838,7 @@ impl PlayerView {
         let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
         let (fsize, trim) = {
             let pl = self.player.read(cx);
-            let dims = pl.frame.as_ref().map(|f| f.size(0));
-            (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
+            (pl.frame.as_ref().map(VideoImage::size).unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
         let layout = aspect::layout((aw, ah), fsize, region, fit);
@@ -1214,7 +1227,7 @@ impl PlayerView {
             )
     }
 
-    fn render_controls(&mut self, time: f64, duration: f64, ui: UiState, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_controls(&mut self, time: f64, duration: f64, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let pl = self.player.read(cx);
         let paused = pl.paused;
@@ -1240,7 +1253,8 @@ impl PlayerView {
         let accent = p.accent;
         let seek_b = self.seek_bounds.clone();
         let vol_b = self.vol_bounds.clone();
-        let _ = window;
+        let fullscreen = crate::ui::app::is_fullscreen(window, cx);
+        let shorts = cx.global::<UiState>().shorts;
         // Narrow frames (the Shorts player) only get the essential buttons.
         let bar_w = f32::from(self.seek_bounds.get().size.width);
         let narrow = bar_w > 0.0 && bar_w < 560.0;
@@ -1601,7 +1615,7 @@ impl PlayerView {
             })
             // youtube.com's bar, right side: Autoplay, Subtitles/CC, Settings, Miniplayer,
             // Theater, Fullscreen
-            .when(!self.pip && !narrow && !ui.shorts, |d| {
+            .when(!self.pip && !narrow && !shorts, |d| {
                 let on = store::settings_snapshot().autoplay_next;
                 d.child(
                     div()
@@ -1679,13 +1693,13 @@ impl PlayerView {
                     }
                 }))
             })
-            .when(!ui.fullscreen && !self.pip && !narrow, |d| {
+            .when(!fullscreen && !self.pip && !narrow, |d| {
                 d.child(ctl_btn("c-theater", "rectangle-horizontal").on_click(|_, _, cx| {
                     crate::ui::app::toggle_theater_mode(cx);
                 }))
             })
             .when(!self.pip, |d| {
-                d.child(ctl_btn("c-fs", if ui.fullscreen { "minimize" } else { "maximize" }).on_click(|_, window, cx| {
+                d.child(ctl_btn("c-fs", if fullscreen { "minimize" } else { "maximize" }).on_click(|_, window, cx| {
                     crate::ui::app::toggle_fullscreen(window, cx);
                 }))
             });

@@ -125,21 +125,27 @@ pub(crate) fn process_alive(pid: u32) -> bool {
             !ok || code == STILL_ACTIVE
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = i32::try_from(pid) else { return false };
+        // SAFETY: signal 0 queries a positive PID without sending a signal.
+        pid > 0 && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::path::Path::new(&format!("/proc/{pid}")).exists() || !std::path::Path::new("/proc/self").exists()
     }
 }
 
 /// Listens for links from later launches; each arrives on the returned channel.
-pub fn listen() -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
+pub fn listen(tx: futures::channel::mpsc::UnboundedSender<String>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
     // Any local process can reach a loopback port, so a link is only taken with this
     // secret. It lives in the profile folder, which only this user can read.
     let token = new_token();
-    std::fs::write(port_file(), format!("{port} {} {token}", std::process::id())).ok()?;
-    let (tx, rx) = futures::channel::mpsc::unbounded();
+    std::fs::write(port_file(), format!("{port} {} {token}", std::process::id()))?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -157,7 +163,7 @@ pub fn listen() -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
             }
         }
     });
-    Some(rx)
+    Ok(())
 }
 
 fn parse_request<'a>(line: &'a str, token: &str) -> Option<&'a str> {

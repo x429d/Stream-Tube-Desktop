@@ -387,6 +387,25 @@ fn watch_route(v: &VideoItem) -> Route {
     }
 }
 
+fn video_click(
+    route: Route,
+    on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, window, cx| {
+        if has_text_selection(window, cx) {
+            return;
+        }
+        if cfg!(target_os = "macos") && event.modifiers().platform {
+            cx.stop_propagation();
+            open_in_new_tab(route.clone(), false, window, cx);
+        } else if let Some(action) = &on_click {
+            action(window, cx);
+        } else {
+            navigate(route.clone(), window, cx);
+        }
+    }
+}
+
 fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
     let title = SharedString::from(title);
     let full_title = title.clone();
@@ -445,12 +464,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
-        .on_click(move |_, window, cx| {
-            if has_text_selection(window, cx) {
-                return;
-            }
-            navigate(route.clone(), window, cx)
-        })
+        .on_click(video_click(route, None))
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
         .child(
@@ -533,12 +547,7 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
-        .on_click(move |_, window, cx| {
-            if has_text_selection(window, cx) {
-                return;
-            }
-            navigate(route.clone(), window, cx)
-        })
+        .on_click(video_click(route, None))
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
         .child(
@@ -578,12 +587,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
-        .on_click(move |_, window, cx| {
-            if has_text_selection(window, cx) {
-                return;
-            }
-            navigate(route.clone(), window, cx)
-        })
+        .on_click(video_click(route, None))
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, thumb_w, thumb_w * (9. / 16.), px(12.), cx))
         .child(
@@ -669,15 +673,7 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
         .hover(move |s| s.bg(p.surface))
         .on_aux_click(middle_click_tab(route.clone()))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, extra.clone()))
-        .on_click(move |_, window, cx| {
-            if has_text_selection(window, cx) {
-                return;
-            }
-            match &on_click {
-                Some(f) => f(window, cx),
-                None => navigate(route.clone(), window, cx),
-            }
-        })
+        .on_click(video_click(route, on_click))
         .child(thumbnail(v, thumb, thumb_size.width, thumb_size.height, px(8.), cx))
         .child(
             div()

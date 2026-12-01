@@ -51,12 +51,21 @@ fn session() -> &'static Mutex<Option<Arc<Session>>> {
     })
 }
 
+/// Safari's YouTube connection for watch history and comment reactions.
+/// It lasts only for the current Stream Tube session.
+#[cfg(target_os = "macos")]
+static SAFARI_SESSION: Mutex<Option<Arc<Session>>> = Mutex::new(None);
+
 fn save(s: Option<&Session>) {
     crate::store::kv_set("web_session", &s.map(|s| serde_json::to_string(s).unwrap_or_default()).unwrap_or_default());
 }
 
 fn has_login(c: &BTreeMap<String, String>) -> bool {
-    (c.contains_key("SAPISID") || c.contains_key("__Secure-3PAPISID")) && (c.contains_key("SID") || c.contains_key("__Secure-3PSID"))
+    has_login_names(|name| c.contains_key(name))
+}
+
+fn has_login_names(has: impl Fn(&str) -> bool) -> bool {
+    (has("SAPISID") || has("__Secure-3PAPISID")) && (has("SID") || has("__Secure-3PSID"))
 }
 
 /// Whether the browser sign-in is connected.
@@ -66,10 +75,12 @@ pub fn connected() -> bool {
 
 /// The account name the browser session belongs to.
 pub fn account_name() -> Option<String> {
-    session().lock().as_ref().and_then(|s| s.account.clone())
+    connected_account_session().and_then(|s| s.account.clone())
 }
 
 pub fn disconnect() {
+    #[cfg(target_os = "macos")]
+    SAFARI_SESSION.lock().take();
     let mut s = session().lock();
     *s = None;
     save(None);
@@ -77,16 +88,35 @@ pub fn disconnect() {
 
 /// Stores a set of youtube.com cookies and checks they belong to a signed-in account.
 fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result<String> {
+    let (candidate, name) = verify_session(cookies, page_id)?;
+    #[cfg(target_os = "macos")]
+    SAFARI_SESSION.lock().take();
+    let mut s = session().lock();
+    save(Some(&candidate));
+    *s = Some(Arc::new(candidate));
+    Ok(name)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn connect_safari(cookies: &[Value], cancel: &AtomicBool) -> Result<String> {
+    let (candidate, name) = verify_session(youtube_cookies(cookies), None)?;
+    let mut current = SAFARI_SESSION.lock();
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow!("Safari sign-in cancelled"));
+    }
+    *current = Some(Arc::new(candidate));
+    Ok(name)
+}
+
+/// Checks the cookies belong to a signed-in account, without replacing the current session.
+fn verify_session(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result<(Session, String)> {
     if !has_login(&cookies) {
         return Err(anyhow!("These cookies aren't from a signed-in YouTube session."));
     }
     let mut candidate = Session { cookies, page_id, history_key: Some(rand::random()), ..Default::default() };
     let name = fetch_account_name(&candidate).context("YouTube didn't accept the session")?;
     candidate.account = Some(name.clone());
-    let mut s = session().lock();
-    save(Some(&candidate));
-    *s = Some(Arc::new(candidate));
-    Ok(name)
+    Ok((candidate, name))
 }
 
 /// Writes the browser sign-in's youtube.com cookies as a Netscape cookies.txt for
@@ -174,6 +204,29 @@ pub(crate) fn web_call_for_session(identity: &Arc<()>, endpoint: &str, body: Val
     web_call_with_session(&connected, endpoint, body)
 }
 
+pub(crate) fn comment_session_identity() -> Option<Arc<()>> {
+    connected_account_session().map(|session| session.identity.clone())
+}
+
+pub(crate) fn is_current_comment_session(identity: &Arc<()>) -> bool {
+    comment_session_identity().is_some_and(|current| Arc::ptr_eq(&current, identity))
+}
+
+pub(super) enum CommentRequest {
+    Load,
+    React,
+}
+
+pub(super) fn comment_call_for_session(identity: &Arc<()>, request: CommentRequest, body: Value) -> Result<Value> {
+    let connected = connected_account_session().filter(|connected| Arc::ptr_eq(&connected.identity, identity))
+        .ok_or_else(|| anyhow!("comment session changed"))?;
+    let endpoint = match request {
+        CommentRequest::Load => "next",
+        CommentRequest::React => "comment/perform_comment_action",
+    };
+    web_call_with_session(&connected, endpoint, body)
+}
+
 pub fn web_call(endpoint: &str, body: Value) -> Result<Value> {
     let connected = active_session().ok_or_else(|| anyhow!("browser sign-in not connected"))?;
     web_call_with_session(&connected, endpoint, body)
@@ -231,7 +284,23 @@ fn active_session() -> Option<Arc<Session>> {
     session().lock().clone()
 }
 
+/// Watch history and comment reactions use the same connected YouTube account.
+fn connected_account_session() -> Option<Arc<Session>> {
+    #[cfg(target_os = "macos")]
+    if let Some(safari) = SAFARI_SESSION.lock().clone() {
+        return Some(safari);
+    }
+    active_session()
+}
+
+/// Runs `f` while no browser session is connected for the watch history.
 pub(super) fn if_disconnected<T>(f: impl FnOnce() -> T) -> Option<T> {
+    #[cfg(target_os = "macos")]
+    let safari = SAFARI_SESSION.lock();
+    #[cfg(target_os = "macos")]
+    if safari.is_some() {
+        return None;
+    }
     let active = session().lock();
     active.is_none().then(f)
 }
@@ -240,8 +309,13 @@ pub(super) fn if_disconnected<T>(f: impl FnOnce() -> T) -> Option<T> {
 pub(super) struct HistorySession(Arc<Session>);
 
 impl HistorySession {
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self(Arc::new(Session::default()))
+    }
+
     pub(super) fn current() -> Option<Self> {
-        active_session().map(Self)
+        connected_account_session().map(Self)
     }
 
     pub(super) fn key(&self) -> u64 {
@@ -249,6 +323,14 @@ impl HistorySession {
     }
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        // Safari's session, when there is one, comes first (the same lock order as `if_disconnected`)
+        #[cfg(target_os = "macos")]
+        {
+            let safari = SAFARI_SESSION.lock();
+            if let Some(safari) = safari.as_ref() {
+                return Arc::ptr_eq(safari, &self.0).then(f);
+            }
+        }
         let active = session().lock();
         active.as_ref().filter(|s| Arc::ptr_eq(s, &self.0)).map(|_| f())
     }
@@ -287,8 +369,30 @@ pub fn browse_continue(token: &str) -> Result<crate::api::types::Page> {
 
 // ───────────── sign-in through a browser ─────────────
 
+#[cfg(target_os = "macos")]
+fn find_macos_browser(applications: &std::path::Path, user_applications: Option<&std::path::Path>) -> Option<(String, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let browsers = [
+        ("Google Chrome", "Google Chrome"),
+        ("Microsoft Edge", "Microsoft Edge"),
+        ("Brave", "Brave Browser"),
+        ("Chromium", "Chromium"),
+        ("Vivaldi", "Vivaldi"),
+    ];
+    browsers.into_iter().find_map(|(name, bundle)| {
+        [Some(applications), user_applications].into_iter().flatten().find_map(|directory| {
+            let executable = directory.join(format!("{bundle}.app")).join("Contents/MacOS").join(bundle);
+            executable
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                .then(|| (name.to_string(), executable))
+        })
+    })
+}
+
 /// Chromium-based browsers the sign-in can use, most likely first.
-fn find_browser() -> Option<(String, PathBuf)> {
+pub(crate) fn find_browser() -> Option<(String, PathBuf)> {
     #[cfg(windows)]
     {
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
@@ -308,6 +412,14 @@ fn find_browser() -> Option<(String, PathBuf)> {
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
+        {
+            let user_applications = dirs::home_dir().map(|home| home.join("Applications"));
+            if let Some(browser) = find_macos_browser(std::path::Path::new("/Applications"), user_applications.as_deref()) {
+                return Some(browser);
+            }
+        }
+
         let names = [
             ("Google Chrome", "google-chrome"),
             ("Google Chrome", "google-chrome-stable"),
@@ -330,11 +442,6 @@ fn find_browser() -> Option<(String, PathBuf)> {
         }
         None
     }
-}
-
-/// Name of the browser the sign-in will open, if there is one.
-pub fn browser_name() -> Option<String> {
-    find_browser().map(|(n, _)| n)
 }
 
 /// The sign-in browser's DevTools connection. It runs over a pair of pipes that
@@ -460,6 +567,8 @@ impl Cdp {
     }
 
     /// The selected channel comes from the YouTube page in this temporary profile.
+    /// (macOS reads the cookies headless, with no YouTube page.)
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn selected_page_id(&mut self) -> Result<Option<String>> {
         let tabs = self.call("Target.getTargets")?;
         let target = tabs.pointer("/result/targetInfos").and_then(Value::as_array)
@@ -514,10 +623,7 @@ fn youtube_cookies(list: &[Value]) -> BTreeMap<String, String> {
 /// temporary profile: the user signs in in a plain browser window, and once that
 /// window is closed a hidden (headless) copy of the browser reads the cookies and
 /// the selected channel over the private DevTools pipes.
-pub fn browser_sign_in(cancel: Arc<AtomicBool>, ready: Arc<AtomicBool>, confirmed: Arc<AtomicBool>) -> Result<String> {
-    let (_, exe) = find_browser().ok_or_else(|| {
-        anyhow!("No supported browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium, or import a cookies.txt file instead.")
-    })?;
+pub fn browser_sign_in(exe: PathBuf, cancel: Arc<AtomicBool>, ready: Arc<AtomicBool>, confirmed: Arc<AtomicBool>) -> Result<String> {
     // the profile folder older versions used
     let _ = std::fs::remove_dir_all(crate::store::data_dir().join("signin-browser"));
     let profile = crate::store::data_dir().join(format!("signin-browser-{:016x}", rand::random::<u64>()));
@@ -708,6 +814,38 @@ mod sign_in_cookie_tests {
     }
 }
 
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_youtube_login_in_the_temporary_profile() {
+        let profile = std::env::temp_dir().join(format!("streamtube-signin-test-{:016x}", rand::random::<u64>()));
+        assert!(!profile_has_login(&profile));
+        for file in ["Default/Cookies", "Default/Network/Cookies"] {
+            let path = profile.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)", []).unwrap();
+            for host in [".google.com", ".youtube.com.evil.example"] {
+                for name in ["LOGIN_INFO", "SID", "SAPISID"] {
+                    db.execute("INSERT INTO cookies VALUES (?1, ?2)", [host, name]).unwrap();
+                }
+            }
+            assert!(!profile_has_login(&profile), "other origins are not a YouTube login");
+            for name in ["LOGIN_INFO", "__Secure-3PSID"] {
+                db.execute("INSERT INTO cookies VALUES ('.youtube.com', ?1)", [name]).unwrap();
+            }
+            assert!(!profile_has_login(&profile), "the session is incomplete");
+            db.execute("INSERT INTO cookies VALUES ('.youtube.com', '__Secure-3PAPISID')", []).unwrap();
+            assert!(profile_has_login(&profile));
+            drop(db);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+}
+
 /// Reads a Netscape-format cookies.txt (as saved by "Get cookies.txt" style
 /// browser extensions) and connects with its youtube.com cookies.
 pub fn import_cookies_txt(path: &std::path::Path) -> Result<String> {
@@ -792,8 +930,34 @@ mod page_id_tests {
         assert!(headers.is_empty());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod browser_tests {
+    use super::find_macos_browser;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn finds_executable_browser_in_macos_app_bundle() {
+        let applications = std::env::temp_dir().join(format!("streamtube-browser-test-{:x}", rand::random::<u64>()));
+        let safari = applications.join("Safari.app/Contents/MacOS/Safari");
+        let brave = applications.join("Brave Browser.app/Contents/MacOS/Brave Browser");
+        for executable in [&safari, &brave] {
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(executable, b"").unwrap();
+        }
+        fs::set_permissions(&safari, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&brave, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = find_macos_browser(&applications, None);
+        fs::set_permissions(&brave, fs::Permissions::from_mode(0o700)).unwrap();
+        let after = find_macos_browser(&applications, None);
+        fs::remove_dir_all(&applications).unwrap();
+
+        assert!(before.is_none());
+        assert_eq!(after, Some(("Brave".into(), brave)));
+    }
+}
 pub(in crate::api) mod reporting;
-pub use reporting::{PlaybackReport, pending_reports};
+pub use reporting::{PlaybackReport, flush_reports_on_exit, pending_reports};
 
 #[cfg(test)]
 mod devtools_pipe_tests {

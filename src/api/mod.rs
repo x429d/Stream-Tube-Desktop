@@ -5,6 +5,8 @@ pub mod http;
 pub mod innertube;
 pub mod jsc;
 pub mod json;
+#[cfg(target_os = "macos")]
+pub mod safari;
 pub mod services;
 pub mod streams;
 pub mod types;

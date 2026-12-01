@@ -626,7 +626,7 @@ impl ShortsPage {
         // A touchpad swipe is a stream of small deltas and a wheel notch one big one.
         // Sum them, move one Short past a threshold, and ignore the rest of that
         // gesture (it ends after a short pause).
-        if !cx.global::<UiState>().fullscreen && self.show_comments && self.comments_bounds.get().contains(&window.mouse_position()) {
+        if !crate::ui::app::is_fullscreen(window, cx) && self.show_comments && self.comments_bounds.get().contains(&window.mouse_position()) {
             return;
         }
         let dy: f32 = ev.delta.pixel_delta(window.line_height()).y.into();
@@ -662,7 +662,11 @@ impl ShortsPage {
             let pl = player(cx);
             let playing = pl.read(cx);
             let frame = if !playing.audio_only && !playing.loading && playing.video.as_ref().is_some_and(|v| v.id == self.list[self.idx].id) {
-                playing.frame.clone()
+                // the GPU path (macOS) has no CPU copy to slide out; the thumbnail is used instead
+                match playing.frame.clone() {
+                    Some(crate::player::controller::VideoImage::Image(frame)) => Some(frame),
+                    _ => None,
+                }
             } else {
                 None
             };
@@ -677,6 +681,7 @@ impl Render for ShortsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
+        let fullscreen = crate::ui::app::is_fullscreen(window, cx);
         let pl = player(cx);
         let playing = pl.read(cx);
         let ready = playing.playback_ready && self.list.get(self.idx).zip(playing.video.as_ref()).is_some_and(|(short, video)| short.id == video.id);
@@ -705,18 +710,18 @@ impl Render for ShortsPage {
         let v = self.list[self.idx].clone();
         let rem = window.rem_size();
         let yt_layout = store::settings_snapshot().shorts_yt_layout;
-        let available_h = if ui.fullscreen { ui.viewport.height.max(px(240.)) } else { (ui.viewport.height - px(88.)).max(px(400.)) };
+        let available_h = if fullscreen { ui.viewport.height.max(px(240.)) } else { (ui.viewport.height - px(88.)).max(px(400.)) };
         let video_w = available_h * (9. / 16.);
         // Use the space beside the video first. On small windows give the title its own row.
-        let side_space = if ui.fullscreen {
+        let side_space = if fullscreen {
             (ui.viewport.width - video_w) * 0.5 - rem * 2.
         } else {
             let comments_w = if self.show_comments { px(380.) + rem } else { px(0.) };
             ui.content_width - video_w - comments_w - rem * 9.
         };
-        let below = side_space < rem * 8. && (ui.fullscreen || !yt_layout);
+        let below = side_space < rem * 8. && (fullscreen || !yt_layout);
         let info_width = if yt_layout { px(250.) } else { side_space.min(px(250.)) };
-        let compact_channel = below && !ui.fullscreen && !v.channel_name.is_empty();
+        let compact_channel = below && !fullscreen && !v.channel_name.is_empty();
         let caption_h = rem * if compact_channel { 4.5 } else { 3.5 };
         let h = if below { available_h - caption_h } else { available_h };
         let w = (h * (9. / 16.)).min(ui.viewport.width);
@@ -732,7 +737,7 @@ impl Render for ShortsPage {
             div().w(w).min_w_0().flex().flex_col().child(video).when(below, |d| {
                 d.child(
                     div().w_full().h(caption_h).pt_1()
-                        .child(title(if ui.fullscreen { white() } else { p.text }))
+                        .child(title(if fullscreen { white() } else { p.text }))
                         .when(compact_channel, |d| {
                             let channel = v.channel_id.clone();
                             d.child(div().id("shorts-caption-channel").text_xs().text_color(p.text2).truncate()
@@ -771,7 +776,7 @@ impl Render for ShortsPage {
                         .absolute()
                         .top(offset - stride)
                         .size_full()
-                        .when(!ui.fullscreen, |d| d.rounded_xl())
+                        .when(!fullscreen, |d| d.rounded_xl())
                         .overflow_hidden()
                         .bg(black())
                         .child(img(source).absolute().size_full().object_fit(fit)),
@@ -786,11 +791,11 @@ impl Render for ShortsPage {
             .absolute()
             .top(offset)
             .size_full()
-            .when(!ui.fullscreen, |d| d.rounded_xl())
+            .when(!fullscreen, |d| d.rounded_xl())
             .overflow_hidden()
             .bg(black())
             .child(crate::ui::slot::player_slot(cx));
-        if ui.fullscreen {
+        if fullscreen {
             return div()
                 .id("shorts-fs")
                 .relative()
