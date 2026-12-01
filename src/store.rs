@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_UP_NEXT_THUMBNAIL_WIDTH: u32 = 168;
 pub const UP_NEXT_THUMBNAIL_SIZES: &[(u32, &str)] = &[(128, "Small"), (DEFAULT_UP_NEXT_THUMBNAIL_WIDTH, "Medium"), (208, "Large")];
+pub const DEFAULT_BUFFER_SECS: u32 = 40;
+pub const BUFFER_DURATIONS: &[(u32, &str)] = &[(DEFAULT_BUFFER_SECS, "40s"), (120, "2m"), (300, "5m"), (600, "10m")];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,6 +53,7 @@ pub struct Settings {
     pub captions_lang: String,
     pub loop_video: bool,
     pub seek_step: f64,
+    pub buffer_secs: u32,
     // SponsorBlock / DeArrow / RYD
     pub sponsorblock: bool,
     pub sponsorblock_server: String,
@@ -201,6 +204,7 @@ impl Default for Settings {
             captions_lang: "en".into(),
             loop_video: false,
             seek_step: 5.0,
+            buffer_secs: DEFAULT_BUFFER_SECS,
             sponsorblock: true,
             sponsorblock_server: "https://sponsor.ajay.app".into(),
             sb_actions: sb,
@@ -354,6 +358,9 @@ fn write_settings_file(s: &Settings) -> Result<()> {
 fn normalize_settings(s: &mut Settings) {
     if !UP_NEXT_THUMBNAIL_SIZES.iter().any(|&(width, _)| width == s.up_next_thumbnail_width) {
         s.up_next_thumbnail_width = DEFAULT_UP_NEXT_THUMBNAIL_WIDTH;
+    }
+    if !BUFFER_DURATIONS.iter().any(|&(secs, _)| secs == s.buffer_secs) {
+        s.buffer_secs = DEFAULT_BUFFER_SECS;
     }
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];
     if s.default_quality != 2160 && s.default_quality != 4320 && !LADDER.contains(&s.default_quality) {
@@ -1401,6 +1408,18 @@ mod settings_tests {
         assert_eq!(s.blocked_keywords, vec!["spoiler".to_string()]);
         assert_eq!(s.sb_actions.get("sponsor").map(String::as_str), Some("ask"));
         assert_eq!(s.default_quality, Settings::default().default_quality);
+    }
+
+    #[test]
+    fn buffer_secs_defaults_and_normalizes() {
+        let mut s = settings_from_value(serde_json::json!({}));
+        assert_eq!(s.buffer_secs, DEFAULT_BUFFER_SECS);
+        s.buffer_secs = 600;
+        normalize_settings(&mut s);
+        assert_eq!(s.buffer_secs, 600);
+        s.buffer_secs = 123;
+        normalize_settings(&mut s);
+        assert_eq!(s.buffer_secs, DEFAULT_BUFFER_SECS);
     }
 
     #[test]

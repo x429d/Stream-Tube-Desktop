@@ -798,6 +798,7 @@ impl SettingsPage {
             .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))
             .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
             .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
+            .child(row("Buffer ahead", "How far ahead the player buffers video", self.choice("buf", store::BUFFER_DURATIONS, s.buffer_secs, |s, v| s.buffer_secs = v, cx), cx))
             .child(row(
                 "External player",
                 &match crate::downloads::detect_player() {

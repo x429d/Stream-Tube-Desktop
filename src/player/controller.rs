@@ -79,6 +79,16 @@ pub enum KeyboardFeedback {
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const BACK_CACHE_SIZE: &str = "12MiB";
 
+/// Maps the forward-buffer setting (seconds) to mpv's `(seconds, demuxer-max-bytes)` limits.
+fn forward_cache_limits(buffer_secs: u32) -> (u32, &'static str) {
+    match buffer_secs {
+        120 => (120, "256MiB"),
+        300 => (300, "512MiB"),
+        600 => (600, "1GiB"),
+        _ => (40, "48MiB"),
+    }
+}
+
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
 
@@ -381,6 +391,8 @@ impl Player {
         // pixel copies (STREAMTUBE_NO_GL=1 forces the software path, e.g. to compare)
         let use_gl = cfg!(target_os = "macos") && s.hwdec && std::env::var_os("STREAMTUBE_NO_GL").is_none();
         let hw = hwdec_option(s.hwdec, false);
+        let (cache_secs, max_bytes) = forward_cache_limits(s.buffer_secs);
+        let cache_secs_str = cache_secs.to_string();
         let opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
             ("vid", if self.foreground || self.in_pip { "auto" } else { "no" }),
@@ -393,9 +405,9 @@ impl Player {
             ("input-vo-keyboard", "no"),
             ("osc", "no"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "48MiB"),
+            ("demuxer-max-bytes", max_bytes),
             ("demuxer-max-back-bytes", BACK_CACHE_SIZE),
-            ("demuxer-readahead-secs", "40"),
+            ("demuxer-readahead-secs", &cache_secs_str),
             ("network-timeout", "20"),
             ("user-agent", ua),
             ("volume", &vol),
@@ -1404,7 +1416,8 @@ impl Player {
         }
         // Bound network readahead so previously buffered ranges survive a seek.
         if !info.is_live {
-            opts.push("cache-secs=40".into());
+            let (cache_secs, _) = forward_cache_limits(store::settings_snapshot().buffer_secs);
+            opts.push(format!("cache-secs={cache_secs}"));
         }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
@@ -1486,6 +1499,14 @@ impl Player {
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
             m.set("hwdec", hwdec_option(s.hwdec, m.gl_renderer().is_some()));
+            let (cache_secs, max_bytes) = forward_cache_limits(s.buffer_secs);
+            let secs_str = cache_secs.to_string();
+            m.set("demuxer-max-bytes", max_bytes);
+            m.set("demuxer-readahead-secs", &secs_str);
+            m.set("cache-secs", &secs_str);
+            if self.video.is_some() && !self.streams.as_ref().is_some_and(|st| st.is_live) {
+                m.set("file-local-options/cache-secs", &secs_str);
+            }
         }
         self.apply_caption_style();
         if self.video.is_some() {
@@ -2596,5 +2617,14 @@ mod queue_extend_tests {
         assert_eq!((q[0].id.as_str(), q[1].id.as_str(), q[2].id.as_str()), ("v0", "v1", "v2"));
         let unique: std::collections::HashSet<&str> = q.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(unique.len(), 250);
+    }
+
+    #[::core::prelude::v1::test]
+    fn forward_cache_limits_map_expected_presets() {
+        assert_eq!(forward_cache_limits(40), (40, "48MiB"));
+        assert_eq!(forward_cache_limits(120), (120, "256MiB"));
+        assert_eq!(forward_cache_limits(300), (300, "512MiB"));
+        assert_eq!(forward_cache_limits(600), (600, "1GiB"));
+        assert_eq!(forward_cache_limits(999), (40, "48MiB"));
     }
 }
