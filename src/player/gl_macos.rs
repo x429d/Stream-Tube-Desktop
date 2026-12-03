@@ -214,11 +214,11 @@ impl SurfaceFrame {
         if nx < 2 || ny < 2 {
             return None;
         }
-        self.with_pixels(|w, h, rgb| {
+        self.with_planes(|p| {
             let mut out = Vec::with_capacity(nx * ny);
             for gy in 0..ny {
                 for gx in 0..nx {
-                    out.push(rgb((w - 1) * gx / (nx - 1), (h - 1) * gy / (ny - 1)));
+                    out.push(p.rgb((p.w - 1) * gx / (nx - 1), (p.h - 1) * gy / (ny - 1)));
                 }
             }
             out
@@ -233,16 +233,21 @@ impl SurfaceFrame {
     }
 
     /// Black bars of the frame, as [`crate::player::aspect::detect_bars`] finds them
-    /// in a software frame. Reads only the pixels the detector looks at.
+    /// in a software frame. Reads only the pixels the detector looks at, and skips
+    /// chroma conversion when luma already exceeds the dark threshold.
     pub fn detect_bars(&self) -> Option<(f32, f32)> {
-        self.with_pixels(|w, h, rgb| crate::player::aspect::detect_bars_by(w as u32, h as u32, |x, y| crate::player::aspect::is_dark(rgb(x as usize, y as usize))))
-            .flatten()
+        self.with_planes(|p| {
+            crate::player::aspect::detect_bars_by(p.w as u32, p.h as u32, |x, y| {
+                let (x, y) = (x as usize, y as usize);
+                // In BT.601, Y = 0.299R + 0.587G + 0.114B, so max(R,G,B) <= 28 implies l <= 29.
+                p.luma(x, y) <= 29 && crate::player::aspect::is_dark(p.rgb(x, y))
+            })
+        })
+        .flatten()
     }
 
-    /// Calls `f(width, height, rgb)` with the frame locked for reading, where
-    /// `rgb(x, y)` is a pixel (0..=255) converted with GPUI's matrix. None when the
-    /// buffer isn't 420f or can't be read.
-    fn with_pixels<R>(&self, f: impl FnOnce(usize, usize, &dyn Fn(usize, usize) -> [u8; 3]) -> R) -> Option<R> {
+    /// Locks a 420f pixel buffer for read-only access and passes its plane reader to `f`.
+    fn with_planes<R>(&self, f: impl FnOnce(&LockedPlanes420f) -> R) -> Option<R> {
         let pb = self.raw();
         unsafe {
             if CVPixelBufferGetPixelFormatType(pb) != PIXEL_FORMAT_420F {
@@ -257,22 +262,44 @@ impl SurfaceFrame {
             let yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
             let cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
             let out = if !yp.is_null() && !cp.is_null() && w >= 2 && h >= 2 && cw >= 1 && ch >= 1 {
-                let rgb = |x: usize, y: usize| -> [u8; 3] {
-                    let (x, y) = (x.min(w - 1), y.min(h - 1));
-                    let (cx, cy) = ((x / 2).min(cw - 1), (y / 2).min(ch - 1));
-                    // x < w, y < h and cx < cw, cy < ch: inside the locked planes
-                    let (l, cb, cr) = (*yp.add(y * ys + x), *cp.add(cy * cs + cx * 2), *cp.add(cy * cs + cx * 2 + 1));
-                    let rgb = gpui_ycbcr_to_rgb([l as f32 / 255.0, cb as f32 / 255.0, cr as f32 / 255.0]);
-                    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    [q(rgb[0]), q(rgb[1]), q(rgb[2])]
-                };
-                Some(f(w, h, &rgb))
+                let planes = LockedPlanes420f { w, h, cw, ch, ys, cs, yp, cp };
+                Some(f(&planes))
             } else {
                 None
             };
             CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             out
         }
+    }
+}
+
+struct LockedPlanes420f {
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    ys: usize,
+    cs: usize,
+    yp: *const u8,
+    cp: *const u8,
+}
+
+impl LockedPlanes420f {
+    fn luma(&self, x: usize, y: usize) -> u8 {
+        let (x, y) = (x.min(self.w - 1), y.min(self.h - 1));
+        unsafe { *self.yp.add(y * self.ys + x) }
+    }
+
+    fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
+        let (x, y) = (x.min(self.w - 1), y.min(self.h - 1));
+        let (cx, cy) = ((x / 2).min(self.cw - 1), (y / 2).min(self.ch - 1));
+        // x < w, y < h and cx < cw, cy < ch: inside the locked planes
+        let (l, cb, cr) = unsafe {
+            (*self.yp.add(y * self.ys + x), *self.cp.add(cy * self.cs + cx * 2), *self.cp.add(cy * self.cs + cx * 2 + 1))
+        };
+        let rgb = gpui_ycbcr_to_rgb([l as f32 / 255.0, cb as f32 / 255.0, cr as f32 / 255.0]);
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [q(rgb[0]), q(rgb[1]), q(rgb[2])]
     }
 }
 
@@ -490,9 +517,9 @@ impl GlRenderer {
             glBindTexture(GL_TEXTURE_2D, self.rgb_tex);
             tex_params(GL_TEXTURE_2D);
             glGenFramebuffers(1, &mut self.rgb_fbo);
-            // half floats keep mpv's output unquantized until the YCbCr pass;
-            // plain RGBA8 if the driver won't render to them
-            for fmt in [GL_RGBA16F, GL_RGBA8] {
+            // The output IOSurface is 8-bit 420f anyway, so RGBA8 halves FBO memory bandwidth
+            // on Apple Silicon for SDR video; keep RGBA16F as fallback.
+            for fmt in [GL_RGBA8, GL_RGBA16F] {
                 let ty = if fmt == GL_RGBA16F { 0x140B } else { GL_UNSIGNED_BYTE };
                 glTexImage2D(GL_TEXTURE_2D, 0, fmt as GLint, w as GLsizei, h as GLsizei, 0, GL_RGBA, ty, std::ptr::null());
                 glBindFramebuffer(GL_FRAMEBUFFER, self.rgb_fbo);

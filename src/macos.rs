@@ -31,6 +31,15 @@ pub fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
+/// Whether the application itself is hidden (e.g. via Cmd+H).
+pub fn app_hidden() -> bool {
+    unsafe {
+        let app: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+        !app.is_null() && objc2::msg_send![app, isHidden]
+    }
+}
+
 pub fn configure_pip_window(window: &Window) {
     if let Some(window) = native_window(window) {
         // GPUI omits the resize style for titlebar-less macOS windows.

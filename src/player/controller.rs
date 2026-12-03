@@ -353,7 +353,11 @@ impl Player {
 
     fn sync_idle(&self, cx: &mut App) {
         if self.in_pip || self.foreground && crate::ui::pip::handle(cx).is_none() {
-            crate::idle_inhibit::set_playing(cx, self.should_inhibit_idle(), !self.audio_only);
+            crate::idle_inhibit::set_playing(
+                cx,
+                self.should_inhibit_idle(),
+                !self.audio_only && self.video_visible(),
+            );
         }
     }
 
@@ -628,12 +632,20 @@ impl Player {
                         }
                         self.hold_picture = None;
                         self.ambient_tick += 1;
+                        let s = store::settings_snapshot();
                         // Each change re-renders the whole watch page around the glow: follow
-                        // the picture's colours about once a second, and only clear changes
+                        // the picture's colours about once a second, and only when the glow
+                        // can actually be shown on screen.
                         let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(900);
-                        let ambient = ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode;
+                        let ambient = ambient_due
+                            && self.ambient_tick % 12 == 1
+                            && s.ambient_mode
+                            && !s.theater_mode
+                            && !self.in_pip
+                            && !self.audio_only
+                            && !crate::ui::music::on(cx);
                         // a few looks a second are enough to follow the bars
-                        let find_bars = self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto";
+                        let find_bars = self.ambient_tick % 10 == 0 && s.aspect_mode == "auto";
                         #[cfg(target_os = "macos")]
                         if let Some(s) = f.surface {
                             // GL path: GPUI draws the pixel buffer itself; the ambient colour

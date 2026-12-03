@@ -1154,10 +1154,14 @@ impl AppView {
         subs.push(window.observe_window_visibility({
             let paused_by_us = std::rc::Rc::new(std::cell::RefCell::new(Vec::<WeakEntity<Player>>::new()));
             move |vis, window, cx| {
-                // minimized or in the tray, nobody sees the video: stop decoding it (audio
-                // and a picture-in-picture window go on). Only when Windows says minimized:
-                // elsewhere "not visible" can also mean covered by another window.
-                let hidden = cfg!(windows) && !vis.is_visible() && window_minimized(window);
+                // Minimized, hidden (Cmd+H), or in the tray: nobody sees the video, so
+                // stop decoding it (audio and a picture-in-picture window go on).
+                #[cfg(target_os = "macos")]
+                let macos_hidden = window_minimized(window) || crate::macos::app_hidden();
+                #[cfg(not(target_os = "macos"))]
+                let macos_hidden = false;
+                let hidden = !vis.is_visible()
+                    && ((cfg!(windows) && window_minimized(window)) || macos_hidden);
                 for player in tab_players(cx) {
                     player.update(cx, |p, cx| p.set_window_hidden(hidden, cx));
                 }
@@ -1224,7 +1228,16 @@ impl AppView {
         super::history::refresh_current(cx, false);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(super::history::REFRESH_INTERVAL).await;
-            if this.update(cx, |_, cx| super::history::refresh_current(cx, false)).is_err() {
+            // Skip periodic network polling while the app has no active window; focus
+            // restoration in `observe_window_activation` refreshes immediately on return.
+            if this
+                .update(cx, |_, cx| {
+                    if cx.active_window().is_some() {
+                        super::history::refresh_current(cx, false);
+                    }
+                })
+                .is_err()
+            {
                 break;
             }
         }).detach();
