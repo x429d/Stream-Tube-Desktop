@@ -19,6 +19,14 @@ pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(handle, _)| *handle))
 }
 
+/// The main app window: any open window that isn't the picture-in-picture one.
+/// Works while the app is minimized, hidden to the tray or behind another app,
+/// when `cx.active_window()` is `None`.
+pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
+    let pip = handle(cx);
+    cx.windows().into_iter().find(|w| Some(*w) != pip)
+}
+
 pub(crate) fn owner(cx: &App) -> Option<Entity<Player>> {
     cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(_, player)| player.clone()))
 }
@@ -169,7 +177,7 @@ fn placeholder() -> impl IntoElement {
         .items_center()
         .justify_center()
         .gap_3()
-        .child(icon("picture-in-picture").size_8())
+        .child(icon("picture-in-picture").size_8().text_color(white()))
         .child(crate::i18n::t("Playing in picture-in-picture").to_string())
         .child(Button::new("return-from-pip").label(crate::i18n::t("Return to player").to_string()).on_click(|_, _, cx| {
             if let Some(panel) = handle(cx) {
@@ -202,24 +210,19 @@ impl PipView {
             match (key, m.shift) {
                 ("space", _) | ("k", false) => {
                     if !ev.is_held {
-                        pl.toggle_pause(cx);
+                        pl.toggle_pause_with_feedback(cx);
                     }
                 }
-                ("j", false) => pl.seek_by(-10.0),
-                ("l", false) => pl.seek_by(10.0),
-                ("left" | "right", _) => {
-                    let before = pl.time;
-                    pl.seek_by(if key == "left" { -step } else { step });
-                    pl.show_keyboard_feedback(KeyboardFeedback::Seek(pl.time - before), cx);
-                }
+                ("j", false) => pl.seek_by_with_feedback(-10.0, cx),
+                ("l", false) => pl.seek_by_with_feedback(10.0, cx),
+                ("left" | "right", _) => pl.seek_by_with_feedback(if key == "left" { -step } else { step }, cx),
                 ("up" | "down", _) => {
                     pl.set_volume(pl.volume + if key == "up" { 5.0 } else { -5.0 });
                     pl.show_keyboard_feedback(KeyboardFeedback::Volume(pl.volume), cx);
                 }
-                ("m", false) => pl.toggle_mute(),
+                ("m", false) => pl.toggle_mute_with_feedback(cx),
                 ("," | "." | "=", true) | ("<" | ">" | "-" | "+", _) => {
-                    pl.step_speed(matches!(key, "." | "=" | ">" | "+"));
-                    crate::ui::toast(cx, crate::i18n::tf!("Speed {0}x", format_args!("{:.2}", pl.speed)));
+                    pl.step_speed_with_feedback(matches!(key, "." | "=" | ">" | "+"), cx);
                 }
                 _ => return false,
             }
@@ -233,7 +236,9 @@ impl PipView {
 }
 
 impl Render for PipView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // the player's right-click menu opens here, at the pointer (#280)
+        let menu = crate::ui::app::menu_element(window, cx);
         div()
             .id("pip")
             .group("pip")
@@ -285,6 +290,7 @@ impl Render for PipView {
                             }),
                     ),
             )
+            .children(menu)
     }
 }
 
