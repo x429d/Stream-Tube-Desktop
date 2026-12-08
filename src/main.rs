@@ -7,6 +7,7 @@ mod feed;
 mod i18n;
 mod idle_inhibit;
 mod import;
+mod incognito;
 mod lan_cast;
 mod links;
 mod locale;
@@ -264,6 +265,10 @@ fn main() {
             // 60 fps video watched next to another app ran at half rate; frames are only
             // drawn when something changed, so an idle background window still costs nothing
             inactive_frame_interval: None,
+            // ...and caps every window at 30 fps while the system power profile is
+            // "power-saver" (common on handhelds and in Steam's Game Mode), so scrolling
+            // and video stuttered; the same "only when something changed" rule applies
+            low_power_frame_interval: None,
             ..Default::default()
         };
         let (main_window, _) = gpui_kit::open_window(opts, cx, |window, cx| {
@@ -289,6 +294,10 @@ fn main() {
             use futures::StreamExt;
             while let Some(arg) = incoming_rx.next().await {
                 let _ = cx.update(|cx| {
+                    let pip = ui::pip::handle(cx);
+                    if Some(main_window) == pip {
+                        return;
+                    }
                     let _ = main_window.update(cx, |_, window, cx| {
                         ui::app::restore_window(window);
                         window.activate_window();

@@ -29,7 +29,9 @@ fn playback_error_message(error: &str) -> String {
     }
     let lower = error.to_ascii_lowercase();
     if lower.contains("sign in to confirm") && (lower.contains("not a bot") || lower.contains("your age")) {
-        let msg = if crate::api::web::connected() {
+        let msg = if crate::incognito::active() {
+            "YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account."
+        } else if crate::api::web::connected() {
             "YouTube requested verification before providing a video stream."
         } else {
             "YouTube blocked anonymous playback for this video. Connect “YouTube watch history” in Settings to play it with your account, or try another network."
@@ -80,6 +82,13 @@ mod playback_error_tests {
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("anonymous playback"));
         assert!(message.contains("try another network."));
+    }
+
+    #[::core::prelude::v1::test]
+    fn explains_incognito_anonymous_playback_errors() {
+        let _guard = crate::incognito::TestGuard::enable();
+        let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
+        assert!(message.contains("Turn off Incognito"));
     }
 
     #[::core::prelude::v1::test]
@@ -161,6 +170,46 @@ mod render_scale_tests {
         let k = render_scale(7680.0, 4320.0, 3840.0, 2160.0, false, true);
         assert!((k - 0.5).abs() < 0.001, "{k}");
         assert!(7680.0 * k <= 3840.0 + 0.5);
+    }
+}
+
+/// Whether a caption track's name still needs the app's "(auto-generated)" label.
+/// YouTube already puts the label, in the app's language, in the names it sends
+/// ("الإنجليزية (تم إنشاؤها تلقائياً)"). Looking only for the English "auto" added
+/// a second copy in every language whose word for it doesn't contain "auto".
+fn needs_auto_label(name: &str, lang: &str, label: &str) -> bool {
+    let name_lc = name.to_lowercase();
+    let label_text = label
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '（' | '）'))
+        .trim()
+        .to_lowercase();
+    if name_lc.contains("auto") || (!label_text.is_empty() && name_lc.contains(&label_text)) {
+        return false;
+    }
+    // yt-dlp calls its original ASR track "English (Original)": no label yet.
+    // Any other name ending in a parenthesis already has YouTube's own label.
+    lang.ends_with("-orig") || !name.trim_end().ends_with([')', '）'])
+}
+
+#[cfg(test)]
+mod auto_label_tests {
+    use super::needs_auto_label;
+
+    #[::core::prelude::v1::test]
+    fn does_not_repeat_the_label_youtube_already_localized() {
+        // Arabic: the name from YouTube already carries the app's own wording.
+        assert!(!needs_auto_label("الإنجليزية (تم إنشاؤها تلقائياً)", "en", " (تم إنشاؤها تلقائياً)"));
+        // A wording that differs from the app's is still recognised by its parenthesis.
+        assert!(!needs_auto_label("английский (создано автоматически)", "en", " (автоматически создано)"));
+        assert!(!needs_auto_label("English (auto-generated)", "en", " (auto-generated)"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn adds_the_label_when_the_name_has_none() {
+        assert!(needs_auto_label("French", "fr", " (auto-generated)"));
+        assert!(needs_auto_label("English (Original)", "en-orig", " (auto-generated)"));
+        assert!(needs_auto_label("", "en", " (auto-generated)"));
     }
 }
 
@@ -283,7 +332,7 @@ impl PlayerView {
                     // and comes back with them when the mouse moves
                     let paused = v.player.read(cx).paused;
                     if v.hovering && !v.mini && !v.controls_visible(paused) {
-                        hide_pointer_until_moved();
+                        cx.hide_cursor_until_mouse_moves();
                     }
                     cx.notify();
                 }
@@ -299,6 +348,19 @@ impl PlayerView {
         }
         let dx: f32 = (x - b.origin.x).into();
         (dx / w).clamp(0.0, 1.0)
+    }
+
+    /// The seek bar and a margin above it: the pointer there previews a seek,
+    /// and a press there starts one. In the mini player this is the only way to
+    /// seek, since its strip has no handler of its own. An unpainted bar (no
+    /// size yet) is no target.
+    fn over_seek_bar(sb: Bounds<Pixels>, position: Point<Pixels>) -> bool {
+        sb.size.width > px(0.)
+            && sb.size.height > px(0.)
+            && position.y >= sb.origin.y - px(12.)
+            && position.y <= sb.origin.y + sb.size.height + px(8.)
+            && position.x >= sb.origin.x
+            && position.x <= sb.origin.x + sb.size.width
     }
 
     fn controls_visible(&self, paused: bool) -> bool {
@@ -323,20 +385,34 @@ impl PlayerView {
     }
 }
 
-/// Hides the mouse pointer until it moves again. GPUI has no public call for
-/// this, so it's per platform; Linux keeps the pointer for now.
-fn hide_pointer_until_moved() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let _: () = objc2::msg_send![objc2::class!(NSCursor), setHiddenUntilMouseMoves: true];
+#[cfg(test)]
+mod seek_zone_tests {
+    use super::PlayerView;
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[::core::prelude::v1::test]
+    fn a_press_seeks_on_the_bar_and_in_a_margin_above_it() {
+        // the mini player's strip: 3px tall at the bottom of its view
+        let bar = Bounds { origin: point(px(10.), px(97.)), size: size(px(200.), px(3.)) };
+        // on the strip itself
+        assert!(PlayerView::over_seek_bar(bar, point(px(100.), px(98.))));
+        // up to 12px above it: the thin strip stays easy to hit
+        assert!(PlayerView::over_seek_bar(bar, point(px(100.), px(85.5))));
+        assert!(!PlayerView::over_seek_bar(bar, point(px(100.), px(84.5))));
+        // beside the strip: a click here still expands the mini player
+        assert!(!PlayerView::over_seek_bar(bar, point(px(5.), px(98.))));
+        assert!(!PlayerView::over_seek_bar(bar, point(px(215.), px(98.))));
     }
-    // GPUI's Windows backend sets the pointer again on the next WM_SETCURSOR,
-    // which comes with the next mouse move (its own keyboard hide works the same way)
-    #[cfg(target_os = "windows")]
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SetCursor(None);
+
+    #[::core::prelude::v1::test]
+    fn an_unpainted_bar_is_no_target() {
+        // until the strip is first drawn its bounds are unknown
+        assert!(!PlayerView::over_seek_bar(Bounds::default(), point(px(0.), px(0.))));
     }
 }
+
+/// Hides the mouse pointer until it moves again using GPUI's platform layer,
+/// so `WM_SETCURSOR` on Windows and Wayland/X11/macOS backends keep it hidden.
 
 /// Saves the aspect mode (a value of `aspect::MODES`) and redraws every player with it.
 pub fn set_aspect_mode(value: &str, cx: &mut App) {
@@ -364,8 +440,8 @@ impl Render for PlayerView {
         // when poke's timer fires: unpausing or closing the menu with the keyboard
         // hides the controls too, without a mouse move to start a timer (#381).
         let shown = self.controls_visible(paused);
-        if self.controls_shown && !shown && self.hovering && !mini {
-            hide_pointer_until_moved();
+        if self.controls_shown && !shown && !mini && (self.hovering || window.is_fullscreen()) {
+            cx.hide_cursor_until_mouse_moves();
         }
         self.controls_shown = shown;
         let time = self.drag_seek.map(|f| f as f64 * pl.duration).unwrap_or(pl.time);
@@ -532,7 +608,8 @@ impl Render for PlayerView {
             .overflow_hidden()
             .when(mini, |d| d.rounded_t(radius))
             .when(round_all, |d| d.rounded_xl())
-            .when(self.drag_seek.is_some(), |d| d.cursor_pointer())
+            // the mini player's progress strip is a seek bar: a pointer over it seeks
+            .when(self.drag_seek.is_some() || (mini && self.hover_frac.is_some()), |d| d.cursor_pointer())
             .bg(black())
             .child({
                 let cell = self.root_bounds.clone();
@@ -580,22 +657,17 @@ impl Render for PlayerView {
                     let f = Self::frac_in(this.vol_bounds.get(), ev.position.x);
                     this.player.update(cx, |p, _| p.set_volume_live(f as f64 * 100.0));
                 } else {
-                    let sb = this.seek_bounds.get();
-                    let near = ev.position.y >= sb.origin.y - px(12.) && ev.position.y <= sb.origin.y + sb.size.height + px(8.);
-                    this.hover_frac = if near && ev.position.x >= sb.origin.x && ev.position.x <= sb.origin.x + sb.size.width {
-                        Some(Self::frac_in(sb, ev.position.x))
-                    } else {
-                        None
-                    };
+                    this.hover_frac = Self::over_seek_bar(this.seek_bounds.get(), ev.position).then(|| Self::frac_in(this.seek_bounds.get(), ev.position.x));
                 }
                 this.poke(cx);
             }))
             // a press anywhere the seek preview shows (just above/below the
-            // thin bar) seeks there, the same as pressing the bar itself
+            // thin bar) seeks there, the same as pressing the bar itself. The
+            // mini player's strip has no handler of its own: it seeks this way (#475)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if this.mini || this.drag_seek.is_some() || this.hover_frac.is_none() {
+                    if this.drag_seek.is_some() || !Self::over_seek_bar(this.seek_bounds.get(), ev.position) {
                         return;
                     }
                     let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
@@ -703,6 +775,9 @@ impl Render for PlayerView {
 
         if !mini && !audio_only {
             if let Some(layer) = self.render_annotations(time, vsize, aspect, full_height, cx) {
+                root = root.child(layer);
+            }
+            if let Some(layer) = self.render_endscreen(time, vsize, aspect, full_height, cx) {
                 root = root.child(layer);
             }
         }
@@ -1054,6 +1129,118 @@ impl PlayerView {
             annotations = annotations.child(el);
         }
         Some(layer.child(annotations).into_any_element())
+    }
+
+    /// YouTube end-screen cards over the video picture (#334).
+    fn render_endscreen(
+        &self,
+        time: f64,
+        vsize: (f64, f64),
+        mode: aspect::Mode,
+        full_height: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::api::types::EndScreenTarget;
+        let list = self.player.read(cx).endscreen.clone();
+        if list.is_empty() {
+            return None;
+        }
+        let active: Vec<_> = list.iter().enumerate().filter(|(_, e)| time >= e.start_secs && time <= e.end_secs).collect();
+        if active.is_empty() {
+            return None;
+        }
+        let area = self.area.get();
+        let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
+        let video = if vsize.0 > 0.0 && vsize.1 > 0.0 { (vsize.0 as f32, vsize.1 as f32) } else { (16.0, 9.0) };
+        let (fsize, trim) = {
+            let pl = self.player.read(cx);
+            let dims = pl.frame.as_ref().map(|f| f.size());
+            (dims.unwrap_or(video), pl.auto_crop.trim)
+        };
+        let (region, fit) = aspect::resolve(mode, fsize, video, trim);
+        let layout = aspect::layout((aw, ah), fsize, region, fit);
+        let (ox, oy, pw, ph) = aspect::picture_region(fsize, video).in_frame(layout);
+        if pw <= 0.0 || ph <= 0.0 {
+            return None;
+        }
+        let (clip_x, clip_y, clip_w, clip_h) = if full_height {
+            region.in_frame(layout)
+        } else {
+            (0.0, 0.0, aw, ah)
+        };
+        let mut container = div()
+            .absolute()
+            .when(full_height, |d| d.left(px(clip_x)).top(px(clip_y)).w(px(clip_w)).h(px(clip_h)))
+            .when(!full_height, |d| d.inset_0())
+            .overflow_hidden();
+        for (i, e) in active {
+            let x = ox - clip_x + e.left * pw;
+            let y = oy - clip_y + e.top * ph;
+            let w = (e.width * pw).max(48.0);
+            let h = (w / e.aspect_ratio).max(48.0);
+            let is_channel = e.style == "CHANNEL";
+            let target = e.target.clone();
+            let mut card = div()
+                .id(("endscreen", i))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .when(is_channel, |d| d.rounded_full())
+                .when(!is_channel, |d| d.rounded_lg())
+                .overflow_hidden()
+                .border_2()
+                .border_color(hsla(0., 0., 1., 0.35))
+                .bg(hsla(0., 0., 0., 0.6))
+                .shadow_lg()
+                .cursor_pointer()
+                .hover(|s| s.border_color(hsla(0., 0., 1., 0.85)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(t) = &target {
+                        let route = match t {
+                            EndScreenTarget::Video { id, playlist_id } => Route::Watch {
+                                id: id.clone(),
+                                playlist: playlist_id.clone(),
+                                start: None,
+                            },
+                            EndScreenTarget::Playlist { id, video_id } => {
+                                if let Some(vid) = video_id {
+                                    Route::Watch { id: vid.clone(), playlist: Some(id.clone()), start: None }
+                                } else {
+                                    Route::Playlist(id.clone())
+                                }
+                            }
+                            EndScreenTarget::Channel { id } => Route::Channel(id.clone()),
+                        };
+                        navigate(route, window, cx);
+                    }
+                });
+            if let Some(url) = &e.image {
+                card = card.child(img(url.clone()).size_full().object_fit(ObjectFit::Cover));
+            }
+            if !e.title.is_empty() && !is_channel {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .px_2()
+                        .py_1()
+                        .bg(hsla(0., 0., 0., 0.72))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(white())
+                        .truncate()
+                        .child(e.title.clone()),
+                );
+            }
+            container = container.child(card);
+        }
+        Some(container.into_any_element())
     }
 }
 
@@ -1489,16 +1676,22 @@ impl PlayerView {
                         ),
                     )
             })
-            .child(
+            .child({
+                // The strip is the mini player's seek bar: it is measured like the
+                // main one, so a press or drag there seeks, and it grows under the
+                // pointer (#475).
+                let active = self.drag_seek.is_some() || self.hover_frac.is_some();
+                let seek_b = self.seek_bounds.clone();
                 div()
                     .absolute()
                     .bottom_0()
                     .left_0()
                     .w_full()
-                    .h(px(3.))
+                    .h(px(if active { 5. } else { 3. }))
                     .bg(hsla(0., 0., 1., 0.2))
-                    .child(div().h_full().w(relative(frac)).bg(pal(cx).accent)),
-            )
+                    .child(canvas(move |b, _, _| seek_b.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .child(div().h_full().w(relative(frac)).bg(pal(cx).accent))
+            })
     }
 
     fn render_controls(&mut self, time: f64, duration: f64, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2314,6 +2507,7 @@ impl PlayerView {
             Menu::Captions => {
                 let cur = pl.caption;
                 let tracks = pl.streams.as_ref().map(|s| s.captions.clone()).unwrap_or_default();
+                let auto_label = translate(" (auto-generated)");
                 panel = panel
                     .child(header("Subtitles/CC", Menu::Main, cx))
                     .child(row("cap-opts".into(), Some("settings"), translate("Options").into(), Some(String::new()), false).on_click(cx.listener(|t, _, _, cx| {
@@ -2328,7 +2522,7 @@ impl PlayerView {
                 );
                 for (i, c) in tracks.iter().enumerate() {
                     panel = panel.child(
-                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && !c.name.contains("auto") { translate(" (auto-generated)") } else { "" }), None, cur == Some(i))
+                        row(SharedString::from(format!("cap-{i}")), None, format!("{}{}", c.name, if c.auto && needs_auto_label(&c.name, &c.lang, auto_label) { auto_label } else { "" }), None, cur == Some(i))
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 t.menu = None;
                                 t.player.update(cx, |p, cx| p.set_caption(Some(i), cx));

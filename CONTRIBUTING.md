@@ -6,7 +6,7 @@ on the approach before you spend time on it.
 
 ## Building
 
-See [Building](README.md#building) in the README. In short: Rust 1.85 or newer,
+See [Building](README.md#building) in the README. In short: Rust 1.92 or newer,
 `libmpv-2.dll` in `third_party/mpv/` on Windows (or libmpv from your package
 manager on Linux), then:
 
@@ -31,6 +31,17 @@ For Apple Silicon, see the [macOS build and playback checks](README.md#macos-loc
   one, say why in the PR.
 - **Keep `Cargo.lock` in the PR** if you changed dependencies; CI builds with `--locked`.
 
+## Translations
+
+The interface text lives in `src/i18n/locales/`, one JSON file per language. Each
+key is the English text and each value is its translation. Keep placeholders such
+as `{0}` or `{title}` as they are. Text that has no translation shows in English.
+
+To add a language, copy one of the files, translate it, and add the language to
+`src/i18n.rs` the way the others are (search it for `Vietnamese` to see each place).
+Translators are credited next to their language in the picker (`app_language` in
+`src/ui/pages/settings.rs`). Check the result in *Settings → General → App language*.
+
 ## Things that won't be merged
 
 - Telemetry, analytics, crash reporting or anything else that sends data
@@ -43,8 +54,8 @@ For Apple Silicon, see the [macOS build and playback checks](README.md#macos-loc
 ## Pull request checks
 
 Pull requests are built and tested on Windows, Linux and Apple Silicon macOS.
-The Linux check builds the `.deb`, `.rpm` and AppImage. The macOS check uploads
-an ad hoc-signed ZIP of the app bundle.
+The Linux check builds the `.deb`, `.rpm` and AppImage and checks that the `.deb`
+installs. The macOS check uploads an ad hoc-signed ZIP of the app bundle.
 
 ## Reporting bugs
 
